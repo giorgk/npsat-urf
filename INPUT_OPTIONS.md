@@ -75,6 +75,8 @@ The previously documented `NPSAT_URF <n_ranks> <n_iters> <array_id>` syntax is o
 | `niter` | `0` (must be set) | Number of input iterations, determining iteration ids `0` through `niter - 1`. This is a count, not the last iteration id. |
 | `output_files_per_part` | `0` | Number of input files processed by each URF MPI process before starting another output part. `0` keeps all that process's results in one part; must be nonnegative. |
 | `progress_percent` | `5` | Progress reporting interval in percent for completed files overall and bytes processed within each input file; must be between `1` and `100`. |
+| `binary_read_max_attempts` | `3` | Total attempts to open a binary trajectory file or read a failed record, including the first attempt. Set to `1` to disable retries. |
+| `binary_read_retry_delay_seconds` | `10` | Whole seconds between binary read attempts. Set to `0` for immediate retries. |
 
 Each MPI process prints per-file progress after finishing streamlines, including its rank, work id, input filename, and processed streamline count. The per-file percentage uses the input-file position in bytes; it is not a time estimate. A single expensive streamline can still cause a pause between updates. Overall `Progress` lines count completed input files. If processing crosses several percentage thresholds at once, only the current percentage is printed, rather than replaying the skipped milestones.
 

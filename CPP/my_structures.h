@@ -94,6 +94,8 @@ struct URFoptions{
     int niter = 0;
     int outputFilesPerPart = 0;
     int progressPercent = 5;
+    int binaryReadMaxAttempts = 3;
+    int binaryReadRetryDelaySeconds = 10;
 
     double alpha = 0.32;
     double beta = 0.83;

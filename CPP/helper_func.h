@@ -20,10 +20,11 @@ bool readOptionFile(const std::string& optfile, URFoptions& opt){
         return false;
     }
     else{
-        std::string line, propname;
+        std::string line;
         int count = 0;
         while (getline(datafile, line)){
             std::istringstream inp(line);
+            std::string propname;
             inp >> propname;
             if (propname.compare("prefix") == 0){
                 inp >> opt.prefixInput;
@@ -51,6 +52,20 @@ bool readOptionFile(const std::string& optfile, URFoptions& opt){
             }
             if (propname.compare("progress_percent") == 0){
                 inp >> opt.progressPercent;
+                continue;
+            }
+            if (propname.compare("binary_read_max_attempts") == 0){
+                if (!(inp >> opt.binaryReadMaxAttempts) || opt.binaryReadMaxAttempts < 1) {
+                    std::cerr << "binary_read_max_attempts must be a positive integer." << std::endl;
+                    return false;
+                }
+                continue;
+            }
+            if (propname.compare("binary_read_retry_delay_seconds") == 0){
+                if (!(inp >> opt.binaryReadRetryDelaySeconds) || opt.binaryReadRetryDelaySeconds < 0) {
+                    std::cerr << "binary_read_retry_delay_seconds must be a nonnegative integer." << std::endl;
+                    return false;
+                }
                 continue;
             }
             if (propname.compare("output_prefix") == 0){

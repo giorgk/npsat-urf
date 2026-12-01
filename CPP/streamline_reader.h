@@ -4,14 +4,17 @@
 #include "my_structures.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <istream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 inline std::uint64_t streamlineId(const double value) {
     return static_cast<std::uint64_t>(std::llround(value));
@@ -162,31 +165,87 @@ inline bool readNextAsciiStreamline(std::istream& in,
     return false;
 }
 
-inline bool readBinaryStreamlineRow(std::istream& in,
-                                    std::array<double, 7>& row,
-                                    const std::string& filename) {
-    in.read(reinterpret_cast<char *>(row.data()),
-            static_cast<std::streamsize>(row.size() * sizeof(double)));
+class BinaryStreamlineReader {
+public:
+    BinaryStreamlineReader(const std::string& filename, const URFoptions& opt, int mpiRank)
+        : filename(filename), maxAttempts(opt.binaryReadMaxAttempts),
+          delaySeconds(opt.binaryReadRetryDelaySeconds), mpiRank(mpiRank) {}
 
-    if (in) {
-        return true;
+    void open() {
+        for (int attempt = 1; ; ++attempt) {
+            input.clear();
+            input.open(filename.c_str(), std::ios::binary | std::ios::ate);
+            if (input) {
+                fileBytes = input.tellg();
+                if (fileBytes >= 0 && input.seekg(0)) {
+                    return;
+                }
+                input.close();
+            }
+            retry(attempt, "Cannot open or measure binary trajectory");
+        }
     }
 
-    if (in.eof() && in.gcount() == 0) {
-        return false;
+    std::streamoff size() const { return fileBytes; }
+    std::streamoff position() const { return offset; }
+
+    bool readRow(std::array<double, 7>& row) {
+        const std::streamsize rowBytes = row.size() * sizeof(double);
+        bool partialRow = false;
+        for (int attempt = 1; ; ++attempt) {
+            if (input) {
+                if (input.read(reinterpret_cast<char*>(row.data()), rowBytes)) {
+                    offset += rowBytes;
+                    return true;
+                }
+                partialRow = partialRow || input.gcount() > 0;
+                if (!input.bad() && input.eof() && !partialRow && offset >= fileBytes) {
+                    return false;
+                }
+            }
+
+            // Reopen at the failed record so parsed rows and their outputs are kept.
+            if (input.is_open()) {
+                input.close();
+            }
+            retry(attempt, "Cannot read complete binary trajectory record");
+            input.clear();
+            input.open(filename.c_str(), std::ios::binary);
+            if (input) {
+                input.seekg(offset);
+            }
+        }
     }
 
-    throw std::runtime_error("Incomplete binary streamline record in: " + filename);
-}
+private:
+    void retry(int attempt, const std::string& reason) const {
+        const std::string message = reason + " in " + filename +
+            " at byte " + std::to_string(offset) + " (attempt " +
+            std::to_string(attempt) + "/" + std::to_string(maxAttempts) + ")";
+        if (attempt == maxAttempts) {
+            throw std::runtime_error(message);
+        }
+        std::cerr << "MPI rank " << mpiRank << ": " << message
+                  << ", retrying in " << delaySeconds << " second(s)" << std::endl;
+        std::this_thread::sleep_for(std::chrono::seconds(delaySeconds));
+    }
 
-inline bool readNextBinaryStreamline(std::istream& in,
+    std::string filename;
+    int maxAttempts;
+    int delaySeconds;
+    int mpiRank;
+    std::ifstream input;
+    std::streamoff fileBytes = 0;
+    std::streamoff offset = 0;
+};
+
+inline bool readNextBinaryStreamline(BinaryStreamlineReader& input,
                                      StreamlineTrajectory& trajectory,
-                                     const std::string& filename,
                                      std::ofstream& discardFile) {
     trajectory.clear();
 
     std::array<double, 7> row;
-    while (readBinaryStreamlineRow(in, row, filename)) {
+    while (input.readRow(row)) {
         if (row[0] == -1.0) {
             if (completeTrajectory(trajectory, streamlineId(row[1]), streamlineId(row[2]),
                                    streamlineId(row[3]), static_cast<int>(std::llround(row[4])),

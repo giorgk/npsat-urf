@@ -270,32 +270,32 @@ bool processInputFile(const int workId,
     const int iterId = workId / opt.nproc;
     const std::string filename = buildArrayInputFilename(opt, inputRankId, iterId);
 
-    std::ifstream datafile;
-    if (opt.fileType.compare("npsat_bin") == 0) {
-        datafile.open(filename.c_str(), std::ios::binary);
-    }
-    else {
-        datafile.open(filename.c_str());
-    }
-    if (!datafile.good()) {
-        std::cerr << "MPI rank " << mpiRank << ": can't open input file "
-                  << filename << std::endl;
-        return false;
-    }
-
-    // Measure separately so a failed size query cannot disturb the reader.
-    std::ifstream sizeFile(filename.c_str(), std::ios::binary | std::ios::ate);
-    const std::streamoff fileBytes = sizeFile.tellg();
-    sizeFile.close();
+    const bool binary = opt.fileType.compare("npsat_bin") == 0;
     int nextFilePercent = opt.progressPercent;
-    std::chrono::steady_clock::time_point beginTime = std::chrono::steady_clock::now();
     int cntStrml = 0;
     StreamlineTrajectory trajectory;
     try {
+        std::ifstream datafile;
+        BinaryStreamlineReader binaryFile(filename, opt, mpiRank);
+        std::streamoff fileBytes;
+        if (binary) {
+            binaryFile.open();
+            fileBytes = binaryFile.size();
+        }
+        else {
+            datafile.open(filename.c_str());
+            if (!datafile) {
+                throw std::runtime_error("Cannot open input file " + filename);
+            }
+            // Measure separately so a failed size query cannot disturb the reader.
+            std::ifstream sizeFile(filename.c_str(), std::ios::binary | std::ios::ate);
+            fileBytes = sizeFile.tellg();
+        }
+        std::chrono::steady_clock::time_point beginTime = std::chrono::steady_clock::now();
         while (true) {
             bool found = false;
-            if (opt.fileType.compare("npsat_bin") == 0) {
-                found = readNextBinaryStreamline(datafile, trajectory, filename, files.discard);
+            if (binary) {
+                found = readNextBinaryStreamline(binaryFile, trajectory, files.discard);
             }
             else {
                 found = readNextAsciiStreamline(datafile, trajectory, files.discard);
@@ -308,7 +308,8 @@ bool processInputFile(const int workId,
                                       cntStrml, beginTime, totalStreamlineSeconds,
                                       maxStreamlineSeconds);
             if (fileBytes > 0) {
-                const std::streamoff position = datafile.tellg();
+                const std::streamoff position = binary ? binaryFile.position() :
+                    static_cast<std::streamoff>(datafile.tellg());
                 // Reserve 100% for successfully reaching the end of the file.
                 const int percent = position < 0 ? 0 : std::min(99,
                     static_cast<int>(100.0L * position / fileBytes));
