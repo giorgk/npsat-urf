@@ -16,6 +16,7 @@
 !/CPP/CMakeLists.txt
 !/CPP/*.cpp
 !/CPP/*.h
+!/CPP/count_gather.py
 
 !/RUST
 /RUST/*

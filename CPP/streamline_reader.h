@@ -12,9 +12,21 @@
 #include <iostream>
 #include <istream>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+
+struct StreamlineTerminations {
+    std::uint64_t records = 0;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> pairs;
+
+    void add(std::uint64_t eid, std::uint64_t sid) {
+        ++records;
+        pairs.emplace(eid, sid);
+    }
+};
 
 inline std::uint64_t streamlineId(const double value) {
     return static_cast<std::uint64_t>(std::llround(value));
@@ -89,7 +101,8 @@ inline bool completeTrajectory(StreamlineTrajectory& trajectory,
 
 inline bool readNextAsciiStreamline(std::istream& in,
                                     StreamlineTrajectory& trajectory,
-                                    std::ofstream& discardFile) {
+                                    std::ofstream& discardFile,
+                                    StreamlineTerminations& terminations) {
     trajectory.clear();
 
     std::string line;
@@ -114,6 +127,7 @@ inline bool readNextAsciiStreamline(std::istream& in,
                 trajectory.clear();
                 continue;
             }
+            terminations.add(streamlineId(Eid), streamlineId(Sid));
             if (completeTrajectory(trajectory, streamlineId(terminationPid), streamlineId(Eid),
                                    streamlineId(Sid), parseEndReasonToken(endReason),
                                    discardFile)) {
@@ -131,6 +145,7 @@ inline bool readNextAsciiStreamline(std::istream& in,
                 trajectory.clear();
                 continue;
             }
+            terminations.add(streamlineId(Eid), streamlineId(Sid));
 
             const std::uint64_t terminationPid = trajectory.samples.empty()
                                                  ? 0
@@ -241,12 +256,14 @@ private:
 
 inline bool readNextBinaryStreamline(BinaryStreamlineReader& input,
                                      StreamlineTrajectory& trajectory,
-                                     std::ofstream& discardFile) {
+                                     std::ofstream& discardFile,
+                                     StreamlineTerminations& terminations) {
     trajectory.clear();
 
     std::array<double, 7> row;
     while (input.readRow(row)) {
         if (row[0] == -1.0) {
+            terminations.add(streamlineId(row[2]), streamlineId(row[3]));
             if (completeTrajectory(trajectory, streamlineId(row[1]), streamlineId(row[2]),
                                    streamlineId(row[3]), static_cast<int>(std::llround(row[4])),
                                    discardFile)) {
@@ -255,6 +272,13 @@ inline bool readNextBinaryStreamline(BinaryStreamlineReader& input,
             continue;
         }
 
+        if (row[0] < 0.0) {
+            throw std::runtime_error("Unexpected binary trajectory marker " +
+                                     std::to_string(row[0]) + " at byte " +
+                                     std::to_string(input.position() -
+                                                    static_cast<std::streamoff>(row.size() * sizeof(double))) +
+                                     " (binary termination marker is -1)");
+        }
         StreamlinePoint sample;
         sample.pid = streamlineId(row[0]);
         sample.Eid = streamlineId(row[1]);

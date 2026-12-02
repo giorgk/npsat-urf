@@ -7,6 +7,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -135,8 +137,6 @@ bool processCompleteStreamline(const StreamlineTrajectory& trajectory,
         return false;
     }
 
-    ++cntStrml;
-
     FittedParam fp;
     ofile << static_cast<unsigned long long>(trajectory.Eid) << ", "
           << static_cast<unsigned long long>(trajectory.Sid) << ", "
@@ -173,6 +173,12 @@ bool processCompleteStreamline(const StreamlineTrajectory& trajectory,
         }
     }
     ofile << std::endl;
+    if (!ofile) {
+        throw std::runtime_error("URF row write failed for Eid " +
+                                 std::to_string(trajectory.Eid) + ", Sid " +
+                                 std::to_string(trajectory.Sid));
+    }
+    ++cntStrml;
 
     const std::chrono::steady_clock::time_point endTime2 = std::chrono::steady_clock::now();
     const double streamlineSeconds =
@@ -190,6 +196,7 @@ struct OutputFiles {
     std::ofstream result;
     std::ofstream discard;
     std::ofstream simplified;
+    std::string resultFilename;
     std::string simplifiedFilename;
     std::string simplifiedVtkFilename;
 };
@@ -208,15 +215,15 @@ bool openOutputFiles(const URFoptions& opt,
                      const int mpiRank,
                      const int partId,
                      OutputFiles& files) {
-    const std::string resultFilename = buildOutputBase(opt.prefixOutput, mpiRank, partId) + ".dat";
+    files.resultFilename = buildOutputBase(opt.prefixOutput, mpiRank, partId) + ".dat";
     const std::string discardFilename = buildOutputBase(opt.prefixDiscard, mpiRank, partId) + ".dat";
     files.simplifiedFilename = buildOutputBase(opt.prefixSimplified, mpiRank, partId) + ".dat";
     files.simplifiedVtkFilename = buildOutputBase(opt.prefixSimplified, mpiRank, partId) + ".vtk";
 
-    files.result.open(resultFilename.c_str());
+    files.result.open(files.resultFilename.c_str());
     if (!files.result.good()) {
         std::cerr << "MPI rank " << mpiRank << ": can't open output file "
-                  << resultFilename << std::endl;
+                  << files.resultFilename << std::endl;
         return false;
     }
     writeOutputHeader(files.result, opt);
@@ -249,6 +256,11 @@ bool closeOutputFiles(const URFoptions& opt,
     if (opt.simplifyStreamline) {
         files.simplified.close();
     }
+    if (!files.result || !files.discard || (opt.simplifyStreamline && !files.simplified)) {
+        std::cerr << "MPI rank " << mpiRank << ": output stream failed during write or close"
+                  << " (URF file " << files.resultFilename << ")" << std::endl;
+        return false;
+    }
     if (opt.writeSimplifiedVtk &&
         !writeSimplifiedStreamlinesVtk(files.simplifiedFilename,
                                        files.simplifiedVtkFilename)) {
@@ -273,6 +285,11 @@ bool processInputFile(const int workId,
     const bool binary = opt.fileType.compare("npsat_bin") == 0;
     int nextFilePercent = opt.progressPercent;
     int cntStrml = 0;
+    std::uint64_t accepted = 0;
+    std::uint64_t segmentRejected = 0;
+    std::uint64_t fitted = 0;
+    StreamlineTerminations terminations;
+    bool success = true;
     StreamlineTrajectory trajectory;
     try {
         std::ifstream datafile;
@@ -295,18 +312,26 @@ bool processInputFile(const int workId,
         while (true) {
             bool found = false;
             if (binary) {
-                found = readNextBinaryStreamline(binaryFile, trajectory, files.discard);
+                found = readNextBinaryStreamline(binaryFile, trajectory, files.discard, terminations);
             }
             else {
-                found = readNextAsciiStreamline(datafile, trajectory, files.discard);
+                found = readNextAsciiStreamline(datafile, trajectory, files.discard, terminations);
             }
             if (!found) {
                 break;
             }
+            ++accepted;
             writeSimplifiedStreamline(trajectory, opt, files.simplified, files.discard);
-            processCompleteStreamline(trajectory, opt, files.result, files.discard,
-                                      cntStrml, beginTime, totalStreamlineSeconds,
-                                      maxStreamlineSeconds);
+            if (processCompleteStreamline(trajectory, opt, files.result, files.discard,
+                                          cntStrml, beginTime, totalStreamlineSeconds,
+                                          maxStreamlineSeconds)) {
+                if (shouldFitEndReason(trajectory.end_reason, opt)) {
+                    ++fitted;
+                }
+            }
+            else {
+                ++segmentRejected;
+            }
             if (fileBytes > 0) {
                 const std::streamoff position = binary ? binaryFile.position() :
                     static_cast<std::streamoff>(datafile.tellg());
@@ -323,18 +348,47 @@ bool processInputFile(const int workId,
                 }
             }
         }
+        if (!binary && !datafile.eof()) {
+            throw std::runtime_error("ASCII trajectory read failed");
+        }
+        files.result.flush();
+        files.discard.flush();
+        if (!files.result || !files.discard) {
+            throw std::runtime_error("URF or discard output write failed");
+        }
     }
     catch (const std::exception& e) {
-        streamlineCount = cntStrml;
         std::cerr << "MPI rank " << mpiRank << ", work " << workId
+                  << " | iteration " << iterId << " | output " << files.resultFilename
                   << ": " << e.what() << std::endl;
-        return false;
+        success = false;
     }
+    const std::uint64_t duplicates = terminations.records - terminations.pairs.size();
+    const std::uint64_t readerRejected = terminations.records - accepted;
+    const std::uint64_t accounted = readerRejected + segmentRejected + cntStrml;
+    success = success && duplicates == 0 && accounted == terminations.pairs.size();
+    std::ostringstream summary;
+    summary << "MPI rank " << mpiRank << " | iteration " << iterId
+            << " | input rank " << inputRankId << " | output " << files.resultFilename
+            << " | termination records " << terminations.records
+            << " | unique Eid/Sid " << terminations.pairs.size()
+            << " | duplicate terminations " << duplicates
+            << " | rejected by reader " << readerRejected
+            << " | rejected during segment construction " << segmentRejected
+            << " | URF rows written " << cntStrml
+            << " | accounted termination records " << accounted
+            << " | terminations without a recorded outcome " << terminations.records - accounted
+            << " | rows with fit attempted " << fitted
+            << " | rows skipped by ER filter " << cntStrml - fitted
+            << " | status " << (success ? "complete" : "failed") << '\n';
+    std::cout << summary.str() << std::flush;
     streamlineCount = cntStrml;
-    std::cout << "MPI rank " << mpiRank << " | work " << workId
-              << " | input " << filename << " | file progress 100% (bytes)"
-              << " | streamlines " << cntStrml << std::endl;
-    return true;
+    if (success) {
+        std::cout << "MPI rank " << mpiRank << " | work " << workId
+                  << " | input " << filename << " | file progress 100% (bytes)"
+                  << " | streamlines " << cntStrml << std::endl;
+    }
+    return success;
 }
 
 void reportProgress(const std::vector<long long>& rankCompletedFiles,
